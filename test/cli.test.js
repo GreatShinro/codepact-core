@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
@@ -211,7 +211,9 @@ test("CLI scans qualified attributes and detects collisions", () => {
 })
 
 test("CLI deduplicates repeated, overlapping, and symlinked scan paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "codepact-dedupe-"))
+	// On macOS, tmpdir() can use /var while cwd resolves through /private/var.
+	// Use one spelling for both absolute scan paths and the spawned cwd.
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "codepact-dedupe-")))
 	try {
 		const contracts = join(dir, "contracts")
 		mkdirSync(contracts)
@@ -452,4 +454,75 @@ test("--require-enums checks the combined scan and preserves JSON output", (t) =
 	const mixed = scan("--require-enums", root, cleanExample)
 	assert.equal(mixed.status, 0, mixed.stderr)
 	assert.equal(mixed.stderr, "")
+})
+
+test("CLI reports misplaced attributes even when no enums are found", () => {
+	const dir = mkdtempSync(join(tmpdir(), "codepact-misplaced-"))
+	try {
+		const file = join(dir, "wrong.rs")
+		writeFileSync(file, "#[contracterror]\nstruct Wrong;\nenum Unrelated { A = 1 }\n")
+		for (const args of [[], ["--markdown"], ["--json"]]) {
+			const result = spawnSync(process.execPath, [cli, ...args, file], { encoding: "utf8" })
+			assert.equal(result.status, 1, result.stderr)
+			assert.match(result.stdout, /attribute-misplaced/)
+			assert.match(result.stdout, /struct Wrong/)
+		}
+	} finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("CLI reports empty enums as warnings and accepts the ignore rule", () => {
+	const dir = mkdtempSync(join(tmpdir(), "codepact-empty-enum-"))
+	try {
+		writeFileSync(join(dir, "errors.rs"), "#[contracterror]\nenum Empty {}\n")
+		const config = join(dir, "config.json")
+		writeFileSync(config, JSON.stringify({ ignore: ["empty-enum"] }))
+		const regular = spawnSync(process.execPath, [cli, "--json", dir], { encoding: "utf8" })
+		assert.equal(regular.status, 0, regular.stderr)
+		assert.equal(JSON.parse(regular.stdout).findings[0].rule, "empty-enum")
+		const strict = spawnSync(process.execPath, [cli, "--strict", dir], { encoding: "utf8" })
+		assert.equal(strict.status, 1, strict.stderr)
+		const ignored = spawnSync(process.execPath, [cli, "--json", "--strict", "--config", config, dir], { encoding: "utf8" })
+		assert.equal(ignored.status, 0, ignored.stderr)
+		assert.deepEqual(JSON.parse(ignored.stdout).findings, [])
+	} finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+test("CLI --exclude skips nested directories before reading files", () => {
+	const dir = mkdtempSync(join(tmpdir(), "codepact-exclude-"))
+	try {
+		mkdirSync(join(dir, "contracts", "vendor", "generated"), { recursive: true })
+		writeFileSync(join(dir, "contracts", "ok.rs"), "#[contracterror]\nenum Ok { A = 1 }\n")
+		writeFileSync(join(dir, "contracts", "vendor", "generated", "broken.rs"), "#[contracterror]\nenum Broken { A = 2, B = 2 }\n")
+		const result = spawnSync(process.execPath, [cli, "--json", "--exclude", "vendor/**", join(dir, "contracts")], { encoding: "utf8" })
+		assert.equal(result.status, 0, result.stderr)
+		assert.deepEqual(JSON.parse(result.stdout).enums.map((item) => item.name), ["Ok"])
+	} finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("CLI scans paths containing spaces with --config and --out", () => {
+	const root = mkdtempSync(join(tmpdir(), "codepact windows path "))
+	try {
+		const workspace = join(root, "contract workspace")
+		mkdirSync(workspace)
+		const source = join(workspace, "errors.rs")
+		const config = join(workspace, "codepact config.json")
+		const output = join(workspace, "codepact report.json")
+		writeFileSync(source, "#[contracterror]\npub enum WindowsPathError { Ok = 100 }\n")
+		writeFileSync(config, JSON.stringify({ ranges: { WindowsPathError: [100, 199] } }))
+
+		const result = spawnSync(
+			process.execPath,
+			[cli, "--json", "--config", config, "--out", output, workspace],
+			{ encoding: "utf8" },
+		)
+		assert.equal(result.status, 0, result.stderr)
+		assert.equal(result.stdout, "")
+		const report = JSON.parse(readFileSync(output, "utf8"))
+		assert.equal(report.enums.length, 1)
+		assert.equal(report.enums[0].name, "WindowsPathError")
+		assert.deepEqual(report.findings, [])
+	} finally {
+		rmSync(root, { recursive: true, force: true })
+	}
 })

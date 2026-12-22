@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 
 import { parseContractErrors } from "../src/parse.js"
 
@@ -118,10 +119,10 @@ test("resolves same-scope constants and simple arithmetic", () => {
 	assert.deepEqual(parseContractErrors(source)[0].variants.map(({name, value}) => [name, value]), [["A", 200], ["B", 201], ["C", 254], ["D", null]])
 })
 
-test("preserves unknown, complex, ambiguous and overflowing expressions as unresolved", () => {
+test("preserves unknown, complex and ambiguous expressions as unresolved while retaining out-of-range values", () => {
 	const source = ["const DUP: u32 = 1;", "const DUP: u32 = 2;", "#[contracterror]", "enum E {", " A = UNKNOWN, B = 1 << 4, C = DUP, D = 0 - 1, E = 4294967295 + 1, F,", "}"].join("\n")
 	const variants = parseContractErrors(source)[0].variants
-	assert.deepEqual(variants.map((v) => [v.name, v.value, v.valueState]), [["A", null, "unresolved"], ["B", null, "unresolved"], ["C", null, "unresolved"], ["D", null, "unresolved"], ["E", null, "unresolved"], ["F", null, undefined]])
+	assert.deepEqual(variants.map((v) => [v.name, v.value, v.valueState]), [["A", null, "unresolved"], ["B", null, "unresolved"], ["C", null, "unresolved"], ["D", -1, undefined], ["E", 4294967296, undefined], ["F", null, undefined]])
 })
 
 test("does not resolve constants from a different module scope or macro arguments", () => {
@@ -222,4 +223,64 @@ test("ignores malformed contracterror attributes with arguments and bounds missi
 		parseContractErrors(source).map(({ name, line }) => [name, line]),
 		[["Real", 7]],
 	)
+})
+
+test("recognizes misplaced attributes without consuming later enums", async () => {
+	const { parseContractErrorItems } = await import("../src/parse.js")
+	const source = [
+		"#[contracterror]", "#[derive(Clone)]", "pub(crate) struct Wrong;",
+		"enum Unrelated { A = 1 }",
+		"#[soroban_sdk::contracterror]", "pub union Other { a: u32 }",
+		"#[contracterror]", "pub enum Right { A = 42 }",
+	].join("\n")
+	const parsed = parseContractErrorItems(source, "sample.rs")
+	assert.deepEqual(parsed.misplaced, [
+		{ kind: "struct", name: "Wrong", file: "sample.rs", line: 1 },
+		{ kind: "union", name: "Other", file: "sample.rs", line: 5 },
+	])
+	assert.deepEqual(parsed.enums.map((item) => item.name), ["Right"])
+	assert.deepEqual(parseContractErrors(source, "sample.rs"), parsed.enums)
+})
+
+test("resolves decimal and hexadecimal u32 suffixes in literals, constants and expressions", () => {
+	const source = [
+		"const BASE: u32 = 0x12Cu32;",
+		"const OFFSET: u32 = 2_u32;",
+		"#[contracterror]",
+		"enum E { Decimal = 300u32, Hex = 0x12Cu32, Underscore = 1_000_u32, UpperHex = 0XFFu32, Maximum = 0xFFFF_FFFFu32, Sum = BASE + OFFSET - 1u32 }",
+	].join("\n")
+	const variants = parseContractErrors(source)[0].variants
+	assert.deepEqual(variants.map(({ name, value }) => [name, value]), [
+		["Decimal", 300], ["Hex", 300], ["Underscore", 1000], ["UpperHex", 255], ["Maximum", 4294967295], ["Sum", 301],
+	])
+})
+
+test("keeps unsupported suffixes unresolved while preserving out-of-range literals", () => {
+	const source = [
+		"#[contracterror]",
+		"enum E { OtherType = 300u64, UpperSuffix = 0x12CU32, Extra = 1u32oops, Overflow = 4294967296u32, HexOverflow = 0x100000000u32, SumOverflow = 4294967295u32 + 1u32 }",
+	].join("\n")
+	const variants = parseContractErrors(source)[0].variants
+	for (const variant of variants.slice(0, 3)) {
+		assert.equal(variant.value, null, variant.name)
+		assert.equal(variant.valueState, "unresolved", variant.name)
+	}
+	assert.deepEqual(variants.slice(3).map(({ name, value }) => [name, value]), [
+		["Overflow", 4294967296],
+		["HexOverflow", 4294967296],
+		["SumOverflow", 4294967296],
+	])
+})
+
+test("seeded parser corpus covers tricky Rust fragments deterministically", () => {
+	const corpus = JSON.parse(readFileSync(new URL("./fixtures/corpus.json", import.meta.url), "utf8"))
+	assert.ok(corpus.length >= 20)
+	for (const fragment of corpus) {
+		assert.ok(fragment.syntax, "every corpus fragment names its syntax")
+		assert.deepEqual(
+			parseContractErrors(fragment.source, `corpus/${fragment.syntax}.rs`).map((entry) => entry.name),
+			fragment.expected ?? [],
+			fragment.syntax,
+		)
+	}
 })
